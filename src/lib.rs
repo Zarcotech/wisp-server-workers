@@ -17,6 +17,10 @@ use worker::{
 use ws_wrapper::WebSocketWrapper;
 mod ws_wrapper;
 
+// A browser page may open several connections to the same host at once.
+// Keep a per-WebSocket limit to protect the Worker without blocking those requests.
+const MAX_ACTIVE_STREAMS: usize = 32;
+
 fn to_worker(val: WispError) -> Error {
 	Error::RustError(val.to_string())
 }
@@ -55,7 +59,7 @@ async fn ws_handler(ws: WebSocket, env: Env) -> Result<()> {
 		console_warn!("Mux future result: {:?}", fut.await);
 	});
 
-	let connected_vec = Arc::new(Mutex::new(Vec::new()));
+	let active_streams = Arc::new(Mutex::new(0usize));
 
 	let allowed_host_regex = env.var("allowed_host_regex").ok().and_then(|x| {
 		let regex = Regex::try_from(x.to_string()).ok();
@@ -66,35 +70,44 @@ async fn ws_handler(ws: WebSocket, env: Env) -> Result<()> {
 	});
 
 	while let Some((packet, stream)) = server.wait_for_stream().await {
-		let connected_vec = connected_vec.clone();
-		let stream_ident = (packet.host.clone(), packet.port);
-		let mut locked = connected_vec.lock().await;
-		if locked.contains(&stream_ident) || locked.len() >= 6 {
-			stream
-				.close(CloseReason::ServerStreamThrottled)
-				.await
-				.map_err(to_worker)?;
-			console_warn!("Blocked stream creation because one stream for that combo was already created or too many sockets were created");
-			continue;
-		}
 		if let Some(ref regex) = allowed_host_regex {
 			if !regex.is_match(&packet.host) {
 				stream
 					.close(CloseReason::ServerStreamBlockedAddress)
 					.await
 					.map_err(to_worker)?;
+				continue;
 			}
 		}
-		locked.push(stream_ident.clone());
-		drop(locked);
+
+		let active_streams = active_streams.clone();
+		let admitted = {
+			let mut active = active_streams.lock().await;
+			if *active >= MAX_ACTIVE_STREAMS {
+				false
+			} else {
+				*active += 1;
+				true
+			}
+		};
+
+		if !admitted {
+			stream
+				.close(CloseReason::ServerStreamThrottled)
+				.await
+				.map_err(to_worker)?;
+			console_warn!("Blocked stream creation because the active stream limit was reached");
+			continue;
+		}
+
 		console_log!("Created stream");
 		spawn_local(async move {
-			console_warn!(
-				"Stream handle future result: {:?}",
-				stream_handler(packet, stream).await
-			);
-			connected_vec.lock().await.retain(|x| *x != stream_ident);
-		})
+			if let Err(error) = stream_handler(packet, stream).await {
+				console_warn!("Stream handler failed: {:?}", error);
+			}
+			let mut active = active_streams.lock().await;
+			*active = active.saturating_sub(1);
+		});
 	}
 
 	Ok(())
