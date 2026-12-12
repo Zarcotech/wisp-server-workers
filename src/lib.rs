@@ -19,7 +19,7 @@ mod ws_wrapper;
 
 // A browser page may open several connections to the same host at once.
 // Keep a per-WebSocket limit to protect the Worker without blocking those requests.
-const MAX_ACTIVE_STREAMS: usize = 32;
+const MAX_ACTIVE_STREAMS: usize = 2048;
 
 fn to_worker(val: WispError) -> Error {
 	Error::RustError(val.to_string())
@@ -96,7 +96,10 @@ async fn ws_handler(ws: WebSocket, env: Env) -> Result<()> {
 				.close(CloseReason::ServerStreamThrottled)
 				.await
 				.map_err(to_worker)?;
-			console_warn!("Blocked stream creation because the active stream limit was reached");
+			console_warn!(
+				"Blocked stream creation at active stream limit ({})",
+				MAX_ACTIVE_STREAMS
+			);
 			continue;
 		}
 
