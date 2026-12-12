@@ -19,7 +19,7 @@ mod ws_wrapper;
 
 // A browser page may open several connections to the same host at once.
 // Keep a per-WebSocket limit to protect the Worker without blocking those requests.
-const MAX_ACTIVE_STREAMS: usize = 2048;
+const MAX_ACTIVE_STREAMS: usize = 128;
 
 fn to_worker(val: WispError) -> Error {
 	Error::RustError(val.to_string())
